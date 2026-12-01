@@ -11,6 +11,7 @@
 
 const { WebSocketServer } = require('ws');
 const P = require('./rl-physics.js');
+const COS = require('./rl-cos.js');     // wraps and goal explosions, unlocked by your stats (the owner has them all)
 
 const RL_PROTO = 4;
 const MATCH_S = 300;                     // five minute matches
@@ -26,6 +27,13 @@ const INVITE_MS = Number(process.env.RL_INVITE_MS) || 5000;                  // 
 const BODIES = ['breaker', 'dune', 'pebble'];
 const ACCENTS = ['#f5f5f5', '#1c1c1c', '#ffd23f', '#3fd17a', '#b56cff', '#ff5fa2', '#4fd8ff', '#ff7a2f'];
 const STAT_KEYS = ['played', 'wins', 'losses', 'goals', 'shots', 'saves', 'demos', 'mvps'];
+// Elo: worked out here and saved where players can't write (users/<uid>/rockleague/rank), so nothing in a browser can change it.
+// Expected = 1 / (1 + 10^((Rthem - Rme) / 400)); new = old + K * (result - expected). 2v2 uses each team's average rating.
+const ELO_START = 1000;
+const eloK = n => n < 2 ? 80 : n < 10 ? 40 : 32;        // even game: about ±40 for your first 2 matches, ±20 up to 10, then ±16
+const ELO_MODES = ['duel', 'doubles'];                  // 1v1 and 2v2 are rated separately
+const PAIR_MAX = 3, PAIR_MS = 24 * 3600 * 1000;         // the same players can only swap rating 3 times a day (stops farming with a friend)
+const QUIT_FREE_S = Number(process.env.RL_QUIT_FREE_S || 60);                                 // someone quits in the first minute: they lose rating, nobody gains any
 
 module.exports = function createRockLeague(ctx) {
   const { verifyToken, modRec, knownNames, USER_RE, EMAIL_DOMAIN, DEV_TOKENS } = ctx;
@@ -40,6 +48,8 @@ module.exports = function createRockLeague(ctx) {
   const queue = [];                      // quick match
   const invites = new Map();             // invite id -> { id, from, to, exp }: kept here, so nobody can fake or stretch one
   const memStats = new Map();
+  const memRank = new Map();             // uid -> { duel: { r, n, peak }, doubles: { ... } }
+  const pairs = new Map();               // 'uidA|uidB' -> times they had a rated game
   let nextId = 1, nextRoom = 1;
   const blank = () => Object.fromEntries(STAT_KEYS.map(k => [k, 0]));
   const safe = (fn, label) => (...a) => { try { return fn(...a); } catch (e) { console.error('[rockleague]', label, e && e.stack || e); } };
@@ -55,18 +65,60 @@ module.exports = function createRockLeague(ctx) {
     const fromEmail = String(who.email).split('@')[0];
     let name = who.devName || fromEmail, banned = !!(modRec.get(who.uid) || {}).banned;
     const stats = Object.assign(blank(), memStats.get(who.uid) || {});
+    let rank = memRank.get(who.uid) || null;
     const db = getDb();
     if (db) {
       try {
-        const [un, mod, st] = await Promise.all(['username', 'mod', 'rockleague/stats'].map(k => db.ref('users/' + who.uid + '/' + k).once('value').then(s => s.val())));
+        const [un, mod, st, rk] = await Promise.all(['username', 'mod', 'rockleague/stats', 'rockleague/rank'].map(k => db.ref('users/' + who.uid + '/' + k).once('value').then(s => s.val())));
+        rank = cleanRank(rk);
         if (typeof un === 'string' && un.toLowerCase() === fromEmail) name = un;
         if (mod && typeof mod === 'object') { if (!modRec.has(who.uid)) modRec.set(who.uid, { banned: !!mod.banned, tamperAt: Number(mod.tamperAt) || 0 }); banned = !!(modRec.get(who.uid) || {}).banned; }
         if (st && typeof st === 'object') for (const k of STAT_KEYS) stats[k] = Number(st[k]) || 0;
       } catch (e) { console.warn('[rockleague] could not read profile', who.uid, e.message); }
     }
     memStats.set(who.uid, stats);
+    memRank.set(who.uid, rank || cleanRank(null));
     if (!USER_RE.test(name)) name = (fromEmail.replace(/[^A-Za-z0-9]/g, '').slice(0, 20)) || 'Player';
-    return { name, stats, banned };
+    return { name, stats, banned, rank: memRank.get(who.uid) };
+  }
+  function cleanRank(v) {
+    const out = {};
+    for (const m of ELO_MODES) {
+      const x = v && typeof v === 'object' && v[m] && typeof v[m] === 'object' ? v[m] : {};
+      const r = Number.isFinite(Number(x.r)) ? Math.max(0, Math.round(Number(x.r))) : ELO_START, n = Math.max(0, Math.floor(Number(x.n) || 0));
+      out[m] = { r, n, peak: Math.max(r, Math.round(Number(x.peak) || 0)) };
+    }
+    return out;
+  }
+  const rankOf = uid => { let r = memRank.get(uid); if (!r) { r = cleanRank(null); memRank.set(uid, r); } return r; };
+  const publicRank = uid => { const r = rankOf(uid); return { duel: { r: r.duel.r, n: r.duel.n }, doubles: { r: r.doubles.r, n: r.doubles.n } }; };
+  // the rating change for a finished match. Only ever called once per match, from endMatch.
+  function rateMatch(room, winner, leaver, list) {
+    const mode = room.size === 2 ? 'doubles' : 'duel';
+    if (room.isPrivate) return { rated: false, why: 'private' };                    // private codes never count
+    if (room.unrated) return { rated: false, why: 'powers' };                        // the owner's powers were used
+    const teams = [list.filter(p => p.team === 0 && p.uid), list.filter(p => p.team === 1 && p.uid)];
+    if (!teams[0].length || !teams[1].length) return { rated: false, why: 'empty' };
+    const now = Date.now(), keys = [];
+    for (const a of teams[0]) for (const b of teams[1]) keys.push([a.uid, b.uid].sort().join('|'));
+    if (keys.some(k => (pairs.get(k) || []).filter(t => now - t < PAIR_MS).length >= PAIR_MAX)) return { rated: false, why: 'repeat' };
+    const secs = (room.world.tick - room.startTick) / 120, quick = !!leaver && secs < QUIT_FREE_S;
+    const avg = t => t.reduce((s, p) => s + rankOf(p.uid)[mode].r, 0) / t.length;
+    const R = [avg(teams[0]), avg(teams[1])];
+    const gone = new Set((room.gone || []).map(g => g.cid)); if (leaver) gone.add(leaver.cid);
+    const out = {};
+    for (const p of teams[0].concat(teams[1])) {
+      const won = p.team === winner && !gone.has(p.cid);                            // leaving early is a loss, like the stats
+      if (won && quick) { out[p.cid] = { d: 0, r: rankOf(p.uid)[mode].r, mode, quick: true }; continue; }
+      const rk = rankOf(p.uid)[mode], E = 1 / (1 + Math.pow(10, (R[1 - p.team] - R[p.team]) / 400));
+      const d = Math.round(eloK(rk.n) * ((won ? 1 : 0) - E));
+      rk.r = Math.max(0, rk.r + d); rk.n++; rk.peak = Math.max(rk.peak, rk.r);
+      out[p.cid] = { d, r: rk.r, mode };
+      const db = getDb();
+      if (db) db.ref('users/' + p.uid + '/rockleague/rank/' + mode).set({ r: rk.r, n: rk.n, peak: rk.peak }).catch(e => console.warn('[rockleague] rating not saved for', p.uid, e.message));
+    }
+    for (const k of keys) pairs.set(k, (pairs.get(k) || []).filter(t => now - t < PAIR_MS).concat(now));
+    return { rated: true, mode, out };
   }
   function saveStats(uid, delta) {
     const s = memStats.get(uid) || blank();
@@ -106,7 +158,7 @@ module.exports = function createRockLeague(ctx) {
   const teamCount = (room, t) => room.seats.filter((p, i) => p && teamOfSeat(room, i) === t).length;
   function roomInfo(room) {
     return { t: 'room', code: room.code, priv: room.isPrivate, phase: room.phase, size: room.size,
-      seats: room.seats.map((p, i) => p ? { id: p.cid, name: p.name, team: teamOfSeat(room, i), body: p.car.body, accent: p.car.accent, mate: p.mate ? p.mate.cid : '' } : null) };
+      seats: room.seats.map((p, i) => p ? { id: p.cid, name: p.name, team: teamOfSeat(room, i), body: p.car.body, accent: p.car.accent, wrap: p.car.wrap || 'stock', fx: p.car.fx || 'classic', elo: rankOf(p.uid)[room.size === 2 ? 'doubles' : 'duel'].r, mate: p.mate ? p.mate.cid : '' } : null) };
   }
   function broadcast(room, obj) { const s = JSON.stringify(obj); for (const p of seated(room)) send(p, s); for (const w of room.watchers) send(w, s); }
   function seat(room, p, idx) {
@@ -127,6 +179,7 @@ module.exports = function createRockLeague(ctx) {
   function startMatch(room) {
     room.score = [0, 0]; room.clock = MATCH_S * 120; room.ot = false; room.zeroWait = 0; room.forfeit = null; room.mvp = null;
     room.rematch.clear(); room.lastTouch = null; room.statsSaved = false; room.gone = [];
+    room.unrated = seated(room).some(p => p.power); room.elo = null;
     room.st = {}; for (const p of seated(room)) room.st[p.cid] = { goals: 0, shots: 0, saves: 0, demos: 0, score: 0, lastShot: -999 };
     room.startTick = room.world.tick;
     kickoff(room);
@@ -197,12 +250,13 @@ module.exports = function createRockLeague(ctx) {
         const won = p.team === winner && !(room.gone || []).some(g => g.cid === p.cid);   // leaving early is a loss
         saveStats(p.uid, { played: 1, wins: won ? 1 : 0, losses: won ? 0 : 1, goals: s.goals || 0, shots: s.shots || 0, saves: s.saves || 0, demos: s.demos || 0, mvps: mvp === p.cid ? 1 : 0 });
       }
+      try { room.elo = rateMatch(room, winner, leaver, list); } catch (e) { console.error('[rockleague] rating error', e && e.stack || e); room.elo = { rated: false, why: 'error' }; }
     }
-    const res = { t: 'end', winner, score: room.score.slice(), forfeit: leaver ? leaver.name : null, mvp,
+    const res = { t: 'end', winner, score: room.score.slice(), forfeit: leaver ? leaver.name : null, mvp, elo: room.elo || { rated: false },
       stats: list.map(p => ({ id: p.cid, name: p.name, team: p.team, ...(room.st[p.cid] || {}) })) };
     room.ev.push({ t: 'end' });
     broadcast(room, res);
-    for (const p of seated(room)) send(p, { t: 'me', stats: memStats.get(p.uid) || blank() });
+    for (const p of seated(room)) send(p, { t: 'me', stats: memStats.get(p.uid) || blank(), rank: publicRank(p.uid) });
   }
 
   /* ---------- the game loop ---------- */
@@ -267,7 +321,7 @@ module.exports = function createRockLeague(ctx) {
     room.score[team]++;
     const lt = room.lastTouch, scorer = lt && lt.team === team ? seated(room).find(p => p.cid === lt.id) : null;
     if (scorer && room.st[scorer.cid]) room.st[scorer.cid].goals++;
-    room.ev.push({ t: 'goal', team, by: scorer ? scorer.name : null, kmh: Math.round(Math.hypot(...b.v) * 3.6), p: b.p.map(v => Math.round(v * 100) / 100) });
+    room.ev.push({ t: 'goal', team, by: scorer ? scorer.name : null, fx: scorer ? scorer.car.fx : 'classic', kmh: Math.round(Math.hypot(...b.v) * 3.6), p: b.p.map(v => Math.round(v * 100) / 100) });   // the scorer's goal explosion
     room.phase = 'goal'; room.pt = GOAL_S * 120;
   }
   function snapshot(room) {
@@ -390,11 +444,13 @@ module.exports = function createRockLeague(ctx) {
     p.power = false; p.frozen = false; p.flipAt = 0;
     if (knownNames) knownNames.set(prof.name.toLowerCase(), p.uid);
     setCar(p, msg.car);
-    send(p, { t: 'welcome', id: p.cid, name: p.name, stats: prof.stats, proto: RL_PROTO, owner: p.owner });
+    send(p, { t: 'welcome', id: p.cid, name: p.name, stats: prof.stats, rank: publicRank(p.uid), proto: RL_PROTO, owner: p.owner });
   }
   function setCar(p, car) {
     const c = car && typeof car === 'object' ? car : {};
-    p.car = { body: BODIES.includes(c.body) ? c.body : 'breaker', accent: ACCENTS.includes(c.accent) ? c.accent : ACCENTS[0] };
+    const st = memStats.get(p.uid) || blank();                         // only what this account has really unlocked
+    p.car = { body: BODIES.includes(c.body) ? c.body : 'breaker', accent: ACCENTS.includes(c.accent) ? c.accent : ACCENTS[0],
+      wrap: COS.wrapFor(typeof c.wrap === 'string' ? c.wrap : '', st, !!p.owner), fx: COS.fxFor(typeof c.fx === 'string' ? c.fx : '', st, !!p.owner) };
   }
   function onInputs(p, msg) {
     if (!p.room || !Array.isArray(msg.k) || msg.k.length > 8 || !Number.isInteger(msg.s) || msg.s < 0) return;
@@ -471,7 +527,7 @@ module.exports = function createRockLeague(ctx) {
       case 'power': {                                     // owner super powers on / off
         if (!p.owner) return;                             // everyone else is simply ignored
         p.power = !p.power;
-        if (p.room) { const car = p.room.world.cars.find(c => c.id === p.cid); if (car) car.pw = p.power ? 1 : 0; broadcast(p.room, { t: 'power', id: p.cid, name: p.name, on: p.power }); }
+        if (p.room) { if (p.power) p.room.unrated = true; const car = p.room.world.cars.find(c => c.id === p.cid); if (car) car.pw = p.power ? 1 : 0; broadcast(p.room, { t: 'power', id: p.cid, name: p.name, on: p.power }); }
         else send(p, { t: 'power', id: p.cid, name: p.name, on: p.power });
         break;
       }
@@ -479,6 +535,7 @@ module.exports = function createRockLeague(ctx) {
         if (!p.owner || !p.room) return;
         const room = p.room, others = seated(room).filter(o => o !== p);
         if (!others.length) return;
+        room.unrated = true;                              // a match with powers used never changes anyone's rating
         if (msg.t === 'freeze') {
           const on = !others.every(o => o.frozen);
           for (const o of others) o.frozen = on;
