@@ -50,6 +50,56 @@ module.exports = function createRockLeague(ctx) {
   const memStats = new Map();
   const memRank = new Map();             // uid -> { duel: { r, n, peak }, doubles: { ... } }
   const pairs = new Map();               // 'uidA|uidB' -> times they had a rated game
+  /* ---------- the global leaderboard ----------
+     Kept here in memory and saved under rlboard/ (players can't read or write it; only this server does). Updated after
+     every rated match, so it can't be edited from a browser. Banned players are left off. */
+  const board = new Map();               // uid -> { n: name, b: banned, duel: { r, g }, doubles: { r, g } }
+  let boardState = 'new', boardFailAt = 0;   // new -> loading -> ready
+  const LB_TOP = 50;
+  function boardPut(uid, name, rank, save) {
+    if (!uid || !rank) return;
+    const cur = board.get(uid) || { n: name || '?', b: false };
+    if (name) cur.n = name;
+    for (const m of ELO_MODES) cur[m] = { r: rank[m].r, g: rank[m].n };
+    board.set(uid, cur);
+    const db = getDb();
+    if (save && db) db.ref('rlboard/' + uid).set({ n: cur.n, b: !!cur.b, duel: cur.duel, doubles: cur.doubles }).catch(e => console.warn('[rockleague] leaderboard not saved', e.message));
+  }
+  async function loadBoard() {
+    if (boardState !== 'new' || Date.now() - boardFailAt < 60000) return; boardState = 'loading';   // after a failure, try again at most once a minute
+    const db = getDb();
+    if (!db) { boardState = 'ready'; return; }
+    try {
+      const v = (await db.ref('rlboard').once('value')).val();
+      if (v && typeof v === 'object') {
+        for (const [uid, e] of Object.entries(v)) {
+          if (!e || typeof e !== 'object') continue;
+          const c = cleanRank(e), g = m => Math.max(0, Math.floor(Number(e[m] && e[m].g) || 0));
+          board.set(uid, { n: String(e.n || '?').slice(0, 20), b: !!e.b, duel: { r: c.duel.r, g: g('duel') }, doubles: { r: c.doubles.r, g: g('doubles') } });
+        }
+      } else {
+        // first time: build it from everyone's saved ratings (once), then it's kept up to date from here on
+        const users = (await db.ref('users').once('value')).val() || {};
+        for (const [uid, u] of Object.entries(users)) {
+          const rk = u && u.rockleague && u.rockleague.rank; if (!rk) continue;
+          const c = cleanRank(rk); if (!c.duel.n && !c.doubles.n) continue;
+          board.set(uid, { n: String(u.username || '?').slice(0, 20), b: !!(u.mod && u.mod.banned), duel: { r: c.duel.r, g: c.duel.n }, doubles: { r: c.doubles.r, g: c.doubles.n } });
+        }
+        const out = {}; for (const [uid, e] of board) out[uid] = e;
+        if (board.size) await db.ref('rlboard').set(out);
+        console.log('[rockleague] leaderboard built from', board.size, 'rated players');
+      }
+      boardState = 'ready';
+    } catch (e) { console.warn('[rockleague] leaderboard load failed, will retry', e.message); boardState = 'new'; boardFailAt = Date.now(); }
+  }
+  const isBanned = (uid, e) => !!((modRec.get(uid) || {}).banned) || (!(modRec.get(uid)) && !!(e && e.b));
+  function topList(mode, meUid) {
+    const rows = [];
+    for (const [uid, e] of board) if (e[mode] && e[mode].g > 0 && !isBanned(uid, e)) rows.push([uid, e.n, e[mode].r, e[mode].g]);
+    rows.sort((a, b) => b[2] - a[2] || b[3] - a[3] || a[1].localeCompare(b[1]));
+    const pos = rows.findIndex(r => r[0] === meUid);
+    return { top: rows.slice(0, LB_TOP).map(r => [r[1], r[2], r[3], r[0] === meUid ? 1 : 0]), me: pos >= 0 ? pos + 1 : 0, of: rows.length };
+  }
   let nextId = 1, nextRoom = 1;
   const blank = () => Object.fromEntries(STAT_KEYS.map(k => [k, 0]));
   const safe = (fn, label) => (...a) => { try { return fn(...a); } catch (e) { console.error('[rockleague]', label, e && e.stack || e); } };
@@ -78,6 +128,7 @@ module.exports = function createRockLeague(ctx) {
     }
     memStats.set(who.uid, stats);
     memRank.set(who.uid, rank || cleanRank(null));
+    { const rr = memRank.get(who.uid), e = board.get(who.uid); if ((rr.duel.n || rr.doubles.n) && (!e || e.duel.g !== rr.duel.n || e.doubles.g !== rr.doubles.n || e.b !== !!banned)) { if (e) e.b = !!banned; boardPut(who.uid, USER_RE.test(name) ? name : '', rr, boardState === 'ready'); } }
     if (!USER_RE.test(name)) name = (fromEmail.replace(/[^A-Za-z0-9]/g, '').slice(0, 20)) || 'Player';
     return { name, stats, banned, rank: memRank.get(who.uid) };
   }
@@ -114,6 +165,7 @@ module.exports = function createRockLeague(ctx) {
       const d = Math.round(eloK(rk.n) * ((won ? 1 : 0) - E));
       rk.r = Math.max(0, rk.r + d); rk.n++; rk.peak = Math.max(rk.peak, rk.r);
       out[p.cid] = { d, r: rk.r, mode };
+      boardPut(p.uid, p.name, rankOf(p.uid), true);
       const db = getDb();
       if (db) db.ref('users/' + p.uid + '/rockleague/rank/' + mode).set({ r: rk.r, n: rk.n, peak: rk.peak }).catch(e => console.warn('[rockleague] rating not saved for', p.uid, e.message));
     }
@@ -473,6 +525,12 @@ module.exports = function createRockLeague(ctx) {
     switch (msg.t) {
       case 'i': onInputs(p, msg); break;
       case 'car': if (!p.room) setCar(p, msg.car); break;
+      case 'lb': {                                                   // the leaderboard (read only)
+        const now = Date.now(); if (now - (p.lbAt || 0) < 1500) break; p.lbAt = now;
+        const reply = () => send(p, { t: 'lb', duel: topList('duel', p.uid), doubles: topList('doubles', p.uid) });
+        if (boardState === 'ready') reply(); else loadBoard().then(reply, reply);
+        break;
+      }
       case 'quick': {
         if (p.room) return;
         unqueue(p);
@@ -595,6 +653,7 @@ module.exports = function createRockLeague(ctx) {
     }
   }, 'heartbeat'), 20000);
 
+  setTimeout(() => loadBoard(), 3000);                     // after the database connects
   return {
     handleUpgrade(req, socket, head) {
       try { wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req)); }
@@ -605,6 +664,7 @@ module.exports = function createRockLeague(ctx) {
       return { players: [...players].filter(p => p.authed && !p.watcher).length, inMatch, queue: queue.length, matches: rooms.size };
     },
     list() { return [...players].filter(p => p.authed && !p.watcher).map(p => ({ name: p.name, room: p.room ? (p.room.code ? 'RockLeague ' + p.room.code : 'RockLeague') : 'RockLeague menu', kills: 0, owner: false })); },
+    setBanned(uid, on) { const e = board.get(uid); if (e) { e.b = !!on; const db = getDb(); if (db) db.ref('rlboard/' + uid + '/b').set(!!on).catch(() => {}); } },
     findByName(lower) { for (const p of byUid.values()) if (p.name.toLowerCase() === lower) return { uid: p.uid, name: p.name }; return null; },
     kick(uid, code) {
       const p = byUid.get(uid); if (!p) return false;

@@ -798,6 +798,7 @@ async function onAdmin(req, res) {
   if (!acct) return adminSend(res, 404, { error: `No account called ${name}.` });
   if (req.url === '/admin/ban') return adminSend(res, 200, await banAccount(acct, me));
   modRec.set(acct.uid, { banned: false, tamperAt: 0 });
+  rlCall(x => x.setBanned(acct.uid, false));
   ALTS.noteUnban(acct.uid);
   if (db) await db.ref('users/' + acct.uid + '/mod').remove().catch(e => console.warn('unban write failed', e.message));
   console.log(`${me.name} unbanned ${acct.name}`);
@@ -811,6 +812,7 @@ async function banAccount(acct, me) {
     if (db) await db.ref('users/' + acct.uid + '/mod').update({ banned: true, bannedAt: admin.database.ServerValue.TIMESTAMP, bannedBy: me.name }).catch(e => console.warn('ban write failed', e.message));
     const p = byUid.get(acct.uid);
     if (p) { send(p, { t: 'err', code: 'banned' }); if (p.room) leaveRoom(p, 'banned'); setTimeout(() => { try { p.ws.close(); } catch (_) {} }, 300); }
+    rlCall(x => x.setBanned(acct.uid, true));                                                              // off the RockLeague leaderboard
     const kickedRL = !!rlCall(x => x.kick(acct.uid, 'banned'), false);                                     // kicked out of RockLeague too
     const kickedOCB = !!ocbCall(x => x.kick(acct.uid, 'banned'), false);                                   // and othercolourbike
     const kickedSurf = !!surfCall(x => x.kick(acct.uid, 'banned'), false);                                 // and SwellSurf
