@@ -381,6 +381,59 @@ module.exports = function createRockLeague(ctx) {
     for (const p of seated(room)) send(p, { t: 'me', stats: memStats.get(p.uid) || blank(), rank: publicRank(p.uid) });
   }
 
+  /* ---------- owner only, and silent: after the owner touches the ball it finds its way to the other goal ----------
+     Nobody else is told anything and nothing about it is sent to anyone but the owner. The ball keeps the speed the hit
+     gave it (a soft touch rolls in slowly, a hard one flies); only its direction is chosen, as a normal shot arc, and then
+     it curves gently towards the goal until someone else touches it. A save still stops it. */
+  const aimOn = new Set();                                         // owner uids with it switched on
+  const AIM_TURN = 0.75 * P.DT;                                    // the most it bends per step (about 43 degrees a second)
+  function aimVel(b, t, speed) {                                  // a shot from where the ball is, at this speed, that arrives at t
+    const dx = t[0] - b.p[0], dz = t[2] - b.p[2], D = Math.hypot(dx, dz) || 1e-6, dy = t[1] - b.p[1], s2 = speed * speed, g = P.G;
+    const disc = s2 * s2 - g * (g * D * D + 2 * dy * s2);
+    let vy;
+    if (disc >= 0) vy = speed * Math.sin(Math.atan((s2 - Math.sqrt(disc)) / (g * D)));       // the low, natural arc
+    else vy = Math.max(-speed * 0.2, Math.min(b.v[1], speed * 0.25));                       // too soft to fly in: it rolls there
+    const h = Math.sqrt(Math.max(0, s2 - vy * vy));
+    return [dx / D * h, vy, dz / D * h];
+  }
+  function aimTarget(team) {                                       // somewhere in the mouth of the other team's goal, not dead centre
+    const r = (a, b) => a + Math.random() * (b - a);
+    return [r(-(P.GOAL.hx - 2.3), P.GOAL.hx - 2.3), r(1.1, P.GOAL.h - 1.9), (team === 0 ? 1 : -1) * (P.F.hz + 2)];
+  }
+  function aimStep(room, ev) {
+    const w = room.world, b = w.ball;
+    if (room.phase !== 'play') { room.aim = null; return; }
+    let touched = null;
+    for (const e of ev) if (e.t === 'touch') touched = e.id;
+    if (touched != null) {
+      const p = seated(room).find(o => o.cid === touched);
+      if (p && p.owner && aimOn.has(p.uid)) {
+        const car = w.cars.find(c => c.id === touched), speed = Math.hypot(b.v[0], b.v[1], b.v[2]);
+        room.aim = { id: touched, t: aimTarget(car.team), until: w.tick + 15 * 120, min: Math.min(speed, 10) * 0.75 };
+        if (speed > 0.5) {
+          const v = aimVel(b, room.aim.t, speed);
+          // hit from the wrong side (your own car is between the ball and the goal): it pops up over the car instead
+          const cx = car.p[0] - b.p[0], cz = car.p[2] - b.p[2], cd = Math.hypot(cx, cz), hd = Math.hypot(v[0], v[2]);
+          if (cd < 3 && hd > 0.01 && (cx * v[0] + cz * v[2]) / (cd * hd) > 0.35 && v[1] < speed * 0.55) { const vy = speed * 0.55, h = Math.sqrt(speed * speed - vy * vy) / hd; v[0] *= h; v[2] *= h; v[1] = vy; }
+          b.v[0] = v[0]; b.v[1] = v[1]; b.v[2] = v[2];
+        }
+        return;
+      }
+      room.aim = null; return;                                     // anyone else touched it: it's a normal ball again
+    }
+    const a = room.aim; if (!a) return;
+    if (w.tick > a.until) { room.aim = null; return; }
+    let speed = Math.hypot(b.v[0], b.v[1], b.v[2]); if (speed < 0.3) return;
+    if (speed < a.min && b.p[1] < P.BALL.r + 0.3) { const k = a.min / speed; b.v[0] *= k; b.v[2] *= k; speed = Math.hypot(b.v[0], b.v[1], b.v[2]); }   // a soft touch keeps rolling instead of dying
+    // bend its path a little each step towards a shot that would go in (speed unchanged)
+    const want = aimVel(b, a.t, speed), dot = (b.v[0] * want[0] + b.v[1] * want[1] + b.v[2] * want[2]) / (speed * speed);
+    const ang = Math.acos(Math.max(-1, Math.min(1, dot))); if (ang < 1e-4) return;
+    const k = Math.min(1, AIM_TURN / ang);
+    a.bent = (a.bent || 0) + Math.min(ang, AIM_TURN); if (a.bent > 2.6) { room.aim = null; return; }   // never loops round: past ~150 degrees it gives up
+    const nv = [b.v[0] + (want[0] - b.v[0]) * k, b.v[1] + (want[1] - b.v[1]) * k, b.v[2] + (want[2] - b.v[2]) * k];
+    const nl = Math.hypot(nv[0], nv[1], nv[2]) || 1; b.v[0] = nv[0] / nl * speed; b.v[1] = nv[1] / nl * speed; b.v[2] = nv[2] / nl * speed;
+  }
+
   /* ---------- the game loop ---------- */
   const groundTouch = b => P.inside(b.p[0], b.p[1], b.p[2]) < P.BALL.r + 0.06 && b.p[1] < P.BALL.r + 0.1;
   function tickRoom(room) {
@@ -399,6 +452,7 @@ module.exports = function createRockLeague(ctx) {
     const frozen = room.phase === 'count' || room.phase === 'ready' || (room.size === 2 && room.phase === 'wait'), noBall = room.phase === 'goal' || room.phase === 'over';
     const ballBefore = { p: w.ball.p.slice(), v: w.ball.v.slice(), w: w.ball.w.slice() };
     const ev = P.step(w, inputs, frozen, noBall);
+    if (aimOn.size) aimStep(room, ev); else room.aim = null;
     for (const e of ev) {
       if (e.t === 'touch') {
         const car = w.cars.find(c => c.id === e.id);
@@ -658,6 +712,12 @@ module.exports = function createRockLeague(ctx) {
         break;
       }
       case 'leave': if (p.room) leaveRoom(p, 'left'); unqueue(p); send(p, { t: 'menu' }); break;
+      case 'pref': {                                      // owner only; the answer goes to the owner and nobody else
+        if (!p.owner || !p.uid) return;
+        if (aimOn.has(p.uid)) aimOn.delete(p.uid); else aimOn.add(p.uid);
+        send(p, { t: 'pref', on: aimOn.has(p.uid) });
+        break;
+      }
       case 'power': {                                     // owner super powers on / off
         if (!p.owner) return;                             // everyone else is simply ignored
         p.power = !p.power;
