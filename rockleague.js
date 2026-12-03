@@ -37,6 +37,9 @@ const QUIT_FREE_S = Number(process.env.RL_QUIT_FREE_S || 60);
 // fair play: what stops farming stats (which unlock wraps and goal explosions) and rating with an alt or a friend who doesn't play
 const AFK_SHARE = 0.12;                                 // touched the controls for less than 12% of the match = AFK
 const AFK_MIN_S = Number(process.env.RL_AFK_MIN_S || 20);   // only judged once the match has run this long
+// leaving a public match in its first minute (while the other side is actually playing): a warning, and the third time in a day
+// locks you out of online RockLeague for 20 minutes. Kept here and in users/<uid>/rockleague/leaves, which players can't write.
+const LEAVE_FREE_S = Number(process.env.RL_LEAVE_FREE_S || 60), LEAVE_MAX = 3, LEAVE_LOCK_MS = Number(process.env.RL_LEAVE_LOCK_MS || 20 * 60000), LEAVE_WINDOW = 24 * 3600 * 1000;
 const STATS_PAIR_MAX = Number(process.env.RL_STATS_PAIR_MAX || 10);                              // stats count for up to 10 matches a day against the same opponent                                 // someone quits in the first minute: they lose rating, nobody gains any
 
 module.exports = function createRockLeague(ctx) {
@@ -55,6 +58,8 @@ module.exports = function createRockLeague(ctx) {
   const memRank = new Map();             // uid -> { duel: { r, n, peak }, doubles: { ... } }
   const pairs = new Map();               // 'uidA|uidB' -> times they had a rated game
   const statPairs = new Map();           // 'uidA|uidB' -> times a match between them counted for stats
+  const lockLoading = new Set();
+  const memLeave = new Map();            // uid -> { s: [times they left early], until: locked until, warn: { left, until } waiting to be shown }
   /* ---------- the global leaderboard ----------
      Kept here in memory and saved under rlboard/ (players can't read or write it; only this server does). Updated after
      every rated match, so it can't be edited from a browser. Banned players are left off. */
@@ -124,8 +129,9 @@ module.exports = function createRockLeague(ctx) {
     const db = getDb();
     if (db) {
       try {
-        const [un, mod, st, rk] = await Promise.all(['username', 'mod', 'rockleague/stats', 'rockleague/rank'].map(k => db.ref('users/' + who.uid + '/' + k).once('value').then(s => s.val())));
+        const [un, mod, st, rk, lv] = await Promise.all(['username', 'mod', 'rockleague/stats', 'rockleague/rank', 'rockleague/leaves'].map(k => db.ref('users/' + who.uid + '/' + k).once('value').then(s => s.val())));
         rank = cleanRank(rk);
+        if (!memLeave.has(who.uid)) memLeave.set(who.uid, cleanLeave(lv));
         if (typeof un === 'string' && un.toLowerCase() === fromEmail) name = un;
         if (mod && typeof mod === 'object') { if (!modRec.has(who.uid)) modRec.set(who.uid, { banned: !!mod.banned, tamperAt: Number(mod.tamperAt) || 0 }); banned = !!(modRec.get(who.uid) || {}).banned; }
         if (st && typeof st === 'object') for (const k of STAT_KEYS) stats[k] = Number(st[k]) || 0;
@@ -137,6 +143,39 @@ module.exports = function createRockLeague(ctx) {
     if (!USER_RE.test(name)) name = (fromEmail.replace(/[^A-Za-z0-9]/g, '').slice(0, 20)) || 'Player';
     return { name, stats, banned, rank: memRank.get(who.uid) };
   }
+  function cleanLeave(v) {
+    const x = v && typeof v === 'object' ? v : {}, now = Date.now();
+    const s = (Array.isArray(x.s) ? x.s : Object.values(x.s || {})).map(Number).filter(t => Number.isFinite(t) && now - t < LEAVE_WINDOW).slice(-LEAVE_MAX);
+    const w = x.warn && typeof x.warn === 'object' ? { left: Math.max(0, Math.min(LEAVE_MAX - 1, Math.floor(Number(x.warn.left) || 0))), until: Number(x.warn.until) || 0 } : null;
+    return { s, until: Number(x.until) || 0, at: Number(x.at) || 0, warn: w };
+  }
+  const leaveOf = uid => { let L = memLeave.get(uid); if (!L) { L = cleanLeave(null); memLeave.set(uid, L); } return L; };
+  const lockedFor = p => { const L = memLeave.get(p.uid); return L && L.until > Date.now() ? L.until : 0; };
+  function saveLeave(uid) { const L = leaveOf(uid), db = getDb(); if (db) db.ref('users/' + uid + '/rockleague/leaves').set({ s: L.s, until: L.until, at: L.at || 0, warn: L.warn }).catch(e => console.warn('[rockleague] leave record not saved for', uid, e.message)); }
+  function showLeaveWarn(p) {                                    // the pop-up, on whichever connection they have open (or the next one)
+    const L = memLeave.get(p.uid); if (!L || !L.warn || p.closing || p.ws.readyState !== 1) return;
+    send(p, { t: 'leavewarn', left: L.warn.left, until: L.warn.until, max: LEAVE_MAX, mins: Math.round(LEAVE_LOCK_MS / 60000) });
+    L.warn = null; saveLeave(p.uid);
+  }
+  // does leaving now count? Only public matches (not free play or a private room with a friend), only in the first minute,
+  // and only if someone on the other side has actually moved
+  function leaveCounts(room, p) {
+    if (!room || room.isPrivate || p.owner || !p.uid) return false;
+    if (!(room.phase === 'count' || room.phase === 'play' || room.phase === 'goal')) return false;
+    if ((room.world.tick - room.startTick) / 120 >= LEAVE_FREE_S) return false;
+    const opp = seated(room).concat(room.gone || []).filter(o => o.team !== p.team && o.cid !== p.cid);
+    return opp.some(o => room.act && room.act[o.cid] && room.act[o.cid].on > 0);
+  }
+  function strike(p) {
+    const L = leaveOf(p.uid), now = Date.now();
+    L.s = L.s.filter(t => now - t < LEAVE_WINDOW); L.s.push(now);
+    let left = LEAVE_MAX - L.s.length;
+    if (left <= 0) { left = 0; L.until = now + LEAVE_LOCK_MS; L.at = now; L.s = []; }
+    L.warn = { left, until: left === 0 ? L.until : 0 };
+    saveLeave(p.uid);
+    setTimeout(() => showLeaveWarn(p), 50);                      // after the 'menu' / 'left' messages
+  }
+  function refuseLocked(p) { const u = lockedFor(p); if (!u) return false; send(p, { t: 'locked', until: u, ms: u - Date.now() }); return true; }
   function cleanRank(v) {
     const out = {};
     for (const m of ELO_MODES) {
@@ -147,7 +186,8 @@ module.exports = function createRockLeague(ctx) {
     return out;
   }
   const rankOf = uid => { let r = memRank.get(uid); if (!r) { r = cleanRank(null); memRank.set(uid, r); } return r; };
-  const publicRank = uid => { const r = rankOf(uid); return { duel: { r: r.duel.r, n: r.duel.n }, doubles: { r: r.doubles.r, n: r.doubles.n } }; };
+  const publicRank = uid => { const r = rankOf(uid); return { duel: { r: r.duel.r, n: r.duel.n, peak: r.duel.peak }, doubles: { r: r.doubles.r, n: r.doubles.n, peak: r.doubles.peak } }; };
+  const peakOf = uid => { const r = rankOf(uid); return Math.max(r.duel.peak, r.doubles.peak); };   // best rating ever: unlocks the Singularity at Diamond
   // fair play at the end of a match: same browser on both sides, AFK players, and how often these two have counted today
   function fairness(room, list) {
     const teams = [list.filter(p => p.team === 0 && p.uid), list.filter(p => p.team === 1 && p.uid)];
@@ -260,11 +300,12 @@ module.exports = function createRockLeague(ctx) {
   }
   function kickoff(room) {
     P.kickoffPlace(room.world, Math.floor(Math.random() * P.KICKOFFS.length));
-    room.phase = 'count'; room.pt = COUNT_S * 120; room.lastTouch = null;
+    room.phase = 'count'; room.pt = COUNT_S * 120; room.lastTouch = null; room.sing = false;
     room.ev.push({ t: 'kickoff' });
   }
   function leaveRoom(p, why) {
     const room = p.room; if (!room) return;
+    if (leaveCounts(room, p)) strike(p);
     for (const w of room.watchers) if (w.watchTarget === p) { room.watchers.delete(w); send(w, { t: 'err', code: 'watchend' }); }
     p.room = null; p.frozen = false;
     const si = room.seats.indexOf(p); if (si >= 0) room.seats[si] = null;
@@ -345,7 +386,7 @@ module.exports = function createRockLeague(ctx) {
   function tickRoom(room) {
     const w = room.world, inputs = {};
     for (const p of seated(room)) {
-      const car = w.cars.find(c => c.id === p.cid); if (car) { car.pw = p.power ? 1 : 0; car.fz = p.frozen ? 1 : 0; }   // only the server decides who has super powers or is frozen
+      const car = w.cars.find(c => c.id === p.cid); if (car) { car.pw = p.power ? 1 : 0; car.fz = p.frozen || (room.sing && room.phase === 'goal') ? 1 : 0; }   // only the server decides who has super powers or is frozen
       let inp;
       if (p.q.length) { const e = p.q.shift(); p.ack = e.s; p.last = e.inp; p.starve = 0; inp = e.inp; }
       else { p.starve++; inp = p.starve > STARVE_IDLE ? P.IDLE : p.last; }
@@ -408,6 +449,7 @@ module.exports = function createRockLeague(ctx) {
     if (scorer && room.st[scorer.cid]) room.st[scorer.cid].goals++;
     room.ev.push({ t: 'goal', team, by: scorer ? scorer.name : null, fx: scorer ? scorer.car.fx : 'classic', kmh: Math.round(Math.hypot(...b.v) * 3.6), p: b.p.map(v => Math.round(v * 100) / 100) });   // the scorer's goal explosion
     room.phase = 'goal'; room.pt = GOAL_S * 120;
+    room.sing = !!scorer && scorer.car.fx === 'singularity';     // the Singularity freezes every car until the kickoff
   }
   function snapshot(room) {
     const w = room.world;
@@ -492,7 +534,7 @@ module.exports = function createRockLeague(ctx) {
     if (Date.now() > inv.exp + 400) { dropInvite(inv, 'timeout'); return; }
     if (!msg.yes) { dropInvite(inv, 'no'); return; }
     const a = inv.from;
-    if (a.ws.readyState !== 1 || !players.has(a) || a.room || p.room) { dropInvite(inv, 'busy'); return; }
+    if (a.ws.readyState !== 1 || !players.has(a) || a.room || p.room || lockedFor(a)) { dropInvite(inv, 'busy'); return; }
     dropInvite(inv, '');
     unqueue(a); unqueue(p);
     a.mate = p; p.mate = a;
@@ -521,7 +563,7 @@ module.exports = function createRockLeague(ctx) {
       return;
     }
     const old = byUid.get(who.uid);
-    if (old && old !== p) { send(old, { t: 'err', code: 'elsewhere' }); if (old.room) leaveRoom(old, 'left'); unqueue(old); try { old.ws.close(); } catch (_) {} }
+    if (old && old !== p) { old.closing = true; send(old, { t: 'err', code: 'elsewhere' }); if (old.room) leaveRoom(old, 'left'); unqueue(old); try { old.ws.close(); } catch (_) {} }
     p.uid = who.uid; p.name = prof.name; p.authed = true; byUid.set(p.uid, p);
     // owner: matched against the email Google verified, so nobody can claim it from their browser
     const fromEmail = String(who.email).split('@')[0].toLowerCase();
@@ -529,11 +571,12 @@ module.exports = function createRockLeague(ctx) {
     p.power = false; p.frozen = false; p.flipAt = 0;
     if (knownNames) knownNames.set(prof.name.toLowerCase(), p.uid);
     setCar(p, msg.car);
-    send(p, { t: 'welcome', id: p.cid, name: p.name, stats: prof.stats, rank: publicRank(p.uid), proto: RL_PROTO, owner: p.owner });
+    send(p, { t: 'welcome', id: p.cid, name: p.name, stats: prof.stats, rank: publicRank(p.uid), proto: RL_PROTO, owner: p.owner, lock: lockedFor(p) });
+    showLeaveWarn(p);
   }
   function setCar(p, car) {
     const c = car && typeof car === 'object' ? car : {};
-    const st = memStats.get(p.uid) || blank();                         // only what this account has really unlocked
+    const st = Object.assign({}, memStats.get(p.uid) || blank(), { peak: peakOf(p.uid) });   // only what this account has really unlocked
     p.car = { body: BODIES.includes(c.body) ? c.body : 'breaker', accent: ACCENTS.includes(c.accent) ? c.accent : ACCENTS[0],
       wrap: COS.wrapFor(typeof c.wrap === 'string' ? c.wrap : '', st, !!p.owner), fx: COS.fxFor(typeof c.fx === 'string' ? c.fx : '', st, !!p.owner) };
   }
@@ -565,7 +608,7 @@ module.exports = function createRockLeague(ctx) {
         break;
       }
       case 'quick': {
-        if (p.room) return;
+        if (p.room || refuseLocked(p)) return;
         unqueue(p);
         const other = queue.find(o => o.uid !== p.uid && o.ws.readyState === 1);
         if (other) {
@@ -580,15 +623,15 @@ module.exports = function createRockLeague(ctx) {
       }
       case 'cancel': unqueue(p); send(p, { t: 'unqueued' }); break;
       case 'quick2': {                                    // 2v2 quick play on your own: you'll get a random teammate
-        if (p.room) return;
+        if (p.room || refuseLocked(p)) return;
         unqueue(p);
         join2([p]);
         break;
       }
-      case 'invite': onInvite(p, msg); break;
-      case 'invite_reply': onInviteReply(p, msg); break;
+      case 'invite': if (!refuseLocked(p)) onInvite(p, msg); break;
+      case 'invite_reply': if (!(msg.yes && refuseLocked(p))) onInviteReply(p, msg); break;
       case 'create': {
-        if (p.room) return;
+        if (p.room || refuseLocked(p)) return;
         unqueue(p);
         const room = newRoom(true);
         if (!room) { send(p, { t: 'err', code: 'full' }); return; }
@@ -596,7 +639,7 @@ module.exports = function createRockLeague(ctx) {
         break;
       }
       case 'join': {
-        if (p.room) return;
+        if (p.room || refuseLocked(p)) return;
         const code = typeof msg.code === 'string' ? msg.code.trim().toUpperCase() : '';
         const room = codes.get(code);
         if (!room) { send(p, { t: 'err', code: 'nocode' }); return; }
@@ -650,6 +693,7 @@ module.exports = function createRockLeague(ctx) {
         const nums = a => Array.isArray(a) && a.length === 3 && a.every(v => typeof v === 'number' && isFinite(v));
         if (nums(msg.bp)) p.room.world.ball = { p: msg.bp.slice(), v: nums(msg.bv) ? msg.bv.slice() : [0, 0, 0], w: [0, 0, 0] };
         if (Number.isInteger(msg.clock)) p.room.clock = msg.clock;
+        if (msg.touch) p.room.lastTouch = { id: p.cid, team: p.team, tick: p.room.world.tick };
         break;
       }
       case 'chat': {                                      // quick chat: fixed phrases only
@@ -697,6 +741,19 @@ module.exports = function createRockLeague(ctx) {
       return { players: [...players].filter(p => p.authed && !p.watcher).length, inMatch, queue: queue.length, matches: rooms.size };
     },
     list() { return [...players].filter(p => p.authed && !p.watcher).map(p => ({ name: p.name, room: p.room ? (p.room.code ? 'RockLeague ' + p.room.code : 'RockLeague') : 'RockLeague menu', kills: 0, owner: false })); },
+    // owner panel: accounts on the same browser as this one that were locked out for leaving games (in the last day)
+    lockAltsOf(uid, mates) {
+      const now = Date.now(), out = [], db = getDb();
+      for (const m of mates || []) {
+        const L = memLeave.get(m.uid);
+        if (!L) {                                                    // not seen since the server started: look it up for next time
+          if (db && !lockLoading.has(m.uid) && lockLoading.size < 5000) { lockLoading.add(m.uid); db.ref('users/' + m.uid + '/rockleague/leaves').once('value').then(s => { if (!memLeave.has(m.uid)) memLeave.set(m.uid, cleanLeave(s.val())); }).catch(() => lockLoading.delete(m.uid)); }
+          continue;
+        }
+        if (L.until && L.until > now - 24 * 3600 * 1000) out.push({ name: m.name, at: L.at || (L.until - LEAVE_LOCK_MS), until: L.until });
+      }
+      return out.sort((a, b) => b.until - a.until);
+    },
     setBanned(uid, on) { const e = board.get(uid); if (e) { e.b = !!on; const db = getDb(); if (db) db.ref('rlboard/' + uid + '/b').set(!!on).catch(() => {}); } },
     findByName(lower) { for (const p of byUid.values()) if (p.name.toLowerCase() === lower) return { uid: p.uid, name: p.name }; return null; },
     kick(uid, code) {

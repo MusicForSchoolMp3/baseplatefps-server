@@ -34,7 +34,10 @@
 #ownerPanel .op-dot i,#acBox .op-dot i{width:8px;height:8px;border-radius:50%;background:#ff3b30;box-shadow:0 0 6px #ff3b30}
 #ownerPanel .op-alts,#acBox .op-alts{grid-column:1/-1;margin:2px 0 0;padding:7px 9px;border-radius:6px;background:rgba(255,60,50,.08);border:1px solid rgba(255,80,70,.25);font-size:12px;color:#e7c9c6}
 #ownerPanel .op-alts b,#acBox .op-alts b{color:#fff}
-#ownerPanel .op-alts ul,#acBox .op-alts ul{margin:4px 0 0;padding-left:16px}`;
+#ownerPanel .op-alts ul,#acBox .op-alts ul{margin:4px 0 0;padding-left:16px}
+#ownerPanel .op-dot.lk{border-color:rgba(255,170,60,.6);background:rgba(255,150,40,.12);color:#ffc46b}
+#ownerPanel .op-dot.lk i{background:#ff9f1a;box-shadow:0 0 6px #ff9f1a}
+#ownerPanel .op-alts.lk{background:rgba(255,150,40,.08);border-color:rgba(255,170,60,.28);color:#ecdcc4}`;
   document.head.appendChild(css);
   const btn = document.createElement('button'); btn.id = 'ownerBtn'; btn.type = 'button'; btn.textContent = 'Owner panel';
   const box = document.createElement('div'); box.id = 'ownerPanel'; box.hidden = true;
@@ -91,6 +94,21 @@
     after(box);
     return dot;
   }
+  // the orange dot: this account shares a browser with one that was locked out of RockLeague for leaving games
+  const clock = t => new Date(t).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  function lockDot(key, name, locks, after) {
+    if (!locks || !locks.length) return null;
+    const dot = document.createElement('span'); dot.className = 'op-dot lk'; dot.title = 'Locked out of RockLeague on the same device (only you can see this)';
+    dot.innerHTML = '<i></i>' + (locks.length === 1 ? 'RockLeague timeout' : locks.length + ' RockLeague timeouts') + ' ' + (altOpen.has(key) ? '▴' : '▾');
+    const box = document.createElement('div'); box.className = 'op-alts lk'; box.hidden = !altOpen.has(key);
+    const head = document.createElement('div'); head.innerHTML = '<b></b> has been on the same device as accounts locked out of RockLeague for leaving games:'; head.querySelector('b').textContent = name;
+    const ul = document.createElement('ul'), now = Date.now();
+    for (const a of locks) { const li = document.createElement('li'); const left = Math.ceil((a.until - now) / 60000); li.textContent = a.name + ' · locked at ' + clock(a.at) + (left > 0 ? ' · ' + left + ' min left' : ' · ended ' + clock(a.until)); ul.append(li); }
+    box.append(head, ul);
+    dot.onclick = e => { e.stopPropagation(); if (altOpen.has(key)) altOpen.delete(key); else altOpen.add(key); box.hidden = !altOpen.has(key); dot.innerHTML = dot.innerHTML.replace(/[▴▾]$/, altOpen.has(key) ? '▴' : '▾'); };
+    after(box);
+    return dot;
+  }
   async function refresh() {
     const list = $('opList');
     try {
@@ -101,11 +119,12 @@
         const row = document.createElement('div'); row.className = 'op-p';
         const who = document.createElement('div'); const n = document.createElement('strong'); n.textContent = pl.name;
         const d = document.createElement('small'); d.textContent = (pl.room || (GAMES[pl.game] || [''])[0]) + (pl.kills ? ' · ' + pl.kills + ' kills' : '');
-        let altBox = null; const dot = altDot('p:' + pl.name, pl.name, pl.alts, b => { altBox = b; });
-        who.append(n); if (dot) who.append(dot); who.append(d); row.append(who);
+        let altBox = null, lockBox = null; const dot = altDot('p:' + pl.name, pl.name, pl.alts, b => { altBox = b; }), ldot = lockDot('l:' + pl.name, pl.name, pl.rlLocks, b => { lockBox = b; });
+        who.append(n); if (dot) who.append(dot); if (ldot) who.append(ldot); who.append(d); row.append(who);
         const w = document.createElement('button'); w.type = 'button'; w.textContent = 'Watch'; w.onclick = () => watch(pl); row.append(w);
         if (!pl.owner) { const b = document.createElement('button'); b.type = 'button'; b.className = 'ban'; b.textContent = 'Ban'; b.onclick = () => arm(b, 'Ban', () => act('ban', pl.name)); row.append(b); } else row.append(document.createElement('span'));
         if (altBox) row.append(altBox);
+        if (lockBox) row.append(lockBox);
         return row;
       }));
     } catch (e) { list.innerHTML = ''; status(e.message, 'bad'); }

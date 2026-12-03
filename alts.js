@@ -144,5 +144,11 @@ module.exports = function createAlts({ getDb, admin, modRec, secret, EMAIL_DOMAI
     for (const d of da) if (db.has(d)) return true;
     return false;
   }
-  return { tag, headers, devOf, seen, noteBan, noteUnban, bannedAltsOf, warm, shareDevice, _readCookie: readCookie };
+  // every other account that has been on one of this account's browsers (for the owner panel)
+  function devMates(uid) {
+    const out = new Map();
+    for (const d of uidDevs.get(uid) || []) for (const [u, n] of devAcc.get(d) || []) if (u !== uid && !out.has(u)) out.set(u, n || '?');
+    return [...out].map(([u, n]) => ({ uid: u, name: n }));
+  }
+  return { tag, headers, devOf, seen, noteBan, noteUnban, bannedAltsOf, warm, shareDevice, devMates, _readCookie: readCookie };
 };

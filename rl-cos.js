@@ -1,11 +1,12 @@
 // RockLeague wraps and goal explosions: the list, and what unlocks each one. The same file runs on the game server
 // (which decides what you're allowed to show) and in the browser (which draws them and shows the garage).
-// Unlocks come from your RockLeague stats, which only the server writes. The owner has everything.
+// Unlocks come from your RockLeague stats and best rank, which only the server writes. The owner has everything.
 (function (root) {
   'use strict';
   const RARITY = {
     common: { name: 'Common', color: '#b0c3d9' }, uncommon: { name: 'Uncommon', color: '#5e98d9' }, rare: { name: 'Rare', color: '#4b69ff' },
     veryrare: { name: 'Very Rare', color: '#8847ff' }, exotic: { name: 'Exotic', color: '#eb4b4b' }, legendary: { name: 'Legendary', color: '#ffc928' },
+    diamond: { name: 'Diamond rank', color: '#6ab6ff' },
   };
   const STAT_TEXT = { played: ['Play', 'match', 'matches'], wins: ['Win', 'match', 'matches'], goals: ['Score', 'goal', 'goals'], saves: ['Make', 'save', 'saves'], mvps: ['Be MVP', 'time', 'times'], demos: ['Get', 'demolition', 'demolitions'] };
   // [id, name, rarity, stat, how many]
@@ -39,11 +40,12 @@
     ['volcano', 'Volcano', 'veryrare', 'wins', 12],
     ['blackhole', 'Black Hole', 'exotic', 'mvps', 8],
     ['supernova', 'Supernova', 'legendary', 'goals', 75],
+    ['singularity', 'Singularity', 'diamond', 'peak', 1400],     // reach Diamond (1400 Elo) in 1v1 or 2v2; 'peak' is your best rating ever
   ];
   const mk = r => ({ id: r[0], name: r[1], rarity: r[2], stat: r[3], n: r[4] });
   const WRAPS = WRAP_ROWS.map(mk), FX = FX_ROWS.map(mk);
   const byId = (list, id) => list.find(x => x.id === id) || null;
-  const need = it => { if (!it.stat) return 'Everyone has this'; const t = STAT_TEXT[it.stat]; return t[0] + ' ' + it.n + ' ' + (it.n === 1 ? t[1] : t[2]); };
+  const need = it => { if (!it.stat) return 'Everyone has this'; if (it.stat === 'peak') return 'Reach Diamond rank'; const t = STAT_TEXT[it.stat]; return t[0] + ' ' + it.n + ' ' + (it.n === 1 ? t[1] : t[2]); };
   const unlocked = (it, stats, owner) => !!it && (owner || !it.stat || (Number((stats || {})[it.stat]) || 0) >= it.n);
   // what someone is allowed to show: anything they haven't unlocked falls back to the plain one
   const wrapFor = (id, stats, owner) => { const it = byId(WRAPS, id); return it && unlocked(it, stats, owner) ? it.id : 'stock'; };

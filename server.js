@@ -757,6 +757,7 @@ async function onAdmin(req, res) {
     for (const pl of list) {                                        // the banned-before dot: worked out here, only ever sent to the owner
       const uid = pl.uid || knownNames.get(String(pl.name).toLowerCase()) || '';
       pl.alts = pl.owner ? [] : ALTS.bannedAltsOf(uid);
+      pl.rlLocks = pl.owner || !uid ? [] : rlCall(x => x.lockAltsOf(uid, ALTS.devMates(uid)), []);   // RockLeague 20-minute lockouts on the same browser
       delete pl.uid;
     }
     return adminSend(res, 200, { players: list.sort((a, b) => a.name.localeCompare(b.name)) });
