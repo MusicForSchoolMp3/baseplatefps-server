@@ -33,7 +33,11 @@ const ELO_START = 1000;
 const eloK = n => n < 2 ? 80 : n < 10 ? 40 : 32;        // even game: about ±40 for your first 2 matches, ±20 up to 10, then ±16
 const ELO_MODES = ['duel', 'doubles'];                  // 1v1 and 2v2 are rated separately
 const PAIR_MAX = 3, PAIR_MS = 24 * 3600 * 1000;         // the same players can only swap rating 3 times a day (stops farming with a friend)
-const QUIT_FREE_S = Number(process.env.RL_QUIT_FREE_S || 60);                                 // someone quits in the first minute: they lose rating, nobody gains any
+const QUIT_FREE_S = Number(process.env.RL_QUIT_FREE_S || 60);
+// fair play: what stops farming stats (which unlock wraps and goal explosions) and rating with an alt or a friend who doesn't play
+const AFK_SHARE = 0.12;                                 // touched the controls for less than 12% of the match = AFK
+const AFK_MIN_S = Number(process.env.RL_AFK_MIN_S || 20);   // only judged once the match has run this long
+const STATS_PAIR_MAX = Number(process.env.RL_STATS_PAIR_MAX || 10);                              // stats count for up to 10 matches a day against the same opponent                                 // someone quits in the first minute: they lose rating, nobody gains any
 
 module.exports = function createRockLeague(ctx) {
   const { verifyToken, modRec, knownNames, USER_RE, EMAIL_DOMAIN, DEV_TOKENS } = ctx;
@@ -50,6 +54,7 @@ module.exports = function createRockLeague(ctx) {
   const memStats = new Map();
   const memRank = new Map();             // uid -> { duel: { r, n, peak }, doubles: { ... } }
   const pairs = new Map();               // 'uidA|uidB' -> times they had a rated game
+  const statPairs = new Map();           // 'uidA|uidB' -> times a match between them counted for stats
   /* ---------- the global leaderboard ----------
      Kept here in memory and saved under rlboard/ (players can't read or write it; only this server does). Updated after
      every rated match, so it can't be edited from a browser. Banned players are left off. */
@@ -143,11 +148,26 @@ module.exports = function createRockLeague(ctx) {
   }
   const rankOf = uid => { let r = memRank.get(uid); if (!r) { r = cleanRank(null); memRank.set(uid, r); } return r; };
   const publicRank = uid => { const r = rankOf(uid); return { duel: { r: r.duel.r, n: r.duel.n }, doubles: { r: r.doubles.r, n: r.doubles.n } }; };
+  // fair play at the end of a match: same browser on both sides, AFK players, and how often these two have counted today
+  function fairness(room, list) {
+    const teams = [list.filter(p => p.team === 0 && p.uid), list.filter(p => p.team === 1 && p.uid)];
+    let sameDevice = false;
+    if (ctx.alts && ctx.alts.shareDevice) for (const a of teams[0]) for (const b of teams[1]) if (ctx.alts.shareDevice(a.uid, b.uid)) sameDevice = true;
+    const afk = new Set();
+    for (const p of list) { const a = room.act && room.act[p.cid]; if (a && a.play >= AFK_MIN_S * 120 && a.on / a.play < AFK_SHARE) afk.add(p.cid); }
+    const afkTeam = [0, 1].map(t => teams[t].length > 0 && teams[t].every(p => afk.has(p.cid)));
+    const now = Date.now(), keys = [];
+    for (const a of teams[0]) for (const b of teams[1]) keys.push([a.uid, b.uid].sort().join('|'));
+    const statsCapped = keys.some(k => (statPairs.get(k) || []).filter(t => now - t < PAIR_MS).length >= STATS_PAIR_MAX);
+    return { sameDevice, afk, afkTeam, statsCapped, keys, now };
+  }
   // the rating change for a finished match. Only ever called once per match, from endMatch.
   function rateMatch(room, winner, leaver, list) {
     const mode = room.size === 2 ? 'doubles' : 'duel';
     if (room.isPrivate) return { rated: false, why: 'private' };                    // private codes never count
     if (room.unrated) return { rated: false, why: 'powers' };                        // the owner's powers were used
+    const fair = room.fair || { sameDevice: false, afkTeam: [false, false] };
+    if (fair.sameDevice) return { rated: false, why: 'device' };                     // their own alt, or someone on the same computer
     const teams = [list.filter(p => p.team === 0 && p.uid), list.filter(p => p.team === 1 && p.uid)];
     if (!teams[0].length || !teams[1].length) return { rated: false, why: 'empty' };
     const now = Date.now(), keys = [];
@@ -161,6 +181,7 @@ module.exports = function createRockLeague(ctx) {
     for (const p of teams[0].concat(teams[1])) {
       const won = p.team === winner && !gone.has(p.cid);                            // leaving early is a loss, like the stats
       if (won && quick) { out[p.cid] = { d: 0, r: rankOf(p.uid)[mode].r, mode, quick: true }; continue; }
+      if (won && fair.afkTeam[1 - p.team]) { out[p.cid] = { d: 0, r: rankOf(p.uid)[mode].r, mode, afk: true }; continue; }   // beating someone who didn't play earns nothing
       const rk = rankOf(p.uid)[mode], E = 1 / (1 + Math.pow(10, (R[1 - p.team] - R[p.team]) / 400));
       const d = Math.round(eloK(rk.n) * ((won ? 1 : 0) - E));
       rk.r = Math.max(0, rk.r + d); rk.n++; rk.peak = Math.max(rk.peak, rk.r);
@@ -231,7 +252,7 @@ module.exports = function createRockLeague(ctx) {
   function startMatch(room) {
     room.score = [0, 0]; room.clock = MATCH_S * 120; room.ot = false; room.zeroWait = 0; room.forfeit = null; room.mvp = null;
     room.rematch.clear(); room.lastTouch = null; room.statsSaved = false; room.gone = [];
-    room.unrated = seated(room).some(p => p.power); room.elo = null;
+    room.unrated = seated(room).some(p => p.power); room.elo = null; room.act = {}; room.fair = null;
     room.st = {}; for (const p of seated(room)) room.st[p.cid] = { goals: 0, shots: 0, saves: 0, demos: 0, score: 0, lastShot: -999 };
     room.startTick = room.world.tick;
     kickoff(room);
@@ -297,14 +318,22 @@ module.exports = function createRockLeague(ctx) {
     room.mvp = mvp;
     if (!room.statsSaved) {
       room.statsSaved = true;
+      const fair = room.fair = fairness(room, list);
+      const counted = !fair.sameDevice && !fair.statsCapped;
+      room.noStats = {};
       for (const p of list) {
         const s = room.st[p.cid] || {};
         const won = p.team === winner && !(room.gone || []).some(g => g.cid === p.cid);   // leaving early is a loss
-        saveStats(p.uid, { played: 1, wins: won ? 1 : 0, losses: won ? 0 : 1, goals: s.goals || 0, shots: s.shots || 0, saves: s.saves || 0, demos: s.demos || 0, mvps: mvp === p.cid ? 1 : 0 });
+        // stats unlock wraps and goal explosions, so farming them doesn't work: not against your own alt (same browser), not while
+        // AFK, not against a team that was AFK, and only 10 matches a day against the same opponent. A loss always counts.
+        const why = fair.sameDevice ? 'device' : fair.statsCapped ? 'repeat' : fair.afk.has(p.cid) ? 'afk' : fair.afkTeam[1 - p.team] ? 'afkopp' : '';
+        if (!why) saveStats(p.uid, { played: 1, wins: won ? 1 : 0, losses: won ? 0 : 1, goals: s.goals || 0, shots: s.shots || 0, saves: s.saves || 0, demos: s.demos || 0, mvps: mvp === p.cid ? 1 : 0 });
+        else { room.noStats[p.cid] = why; if (!won) saveStats(p.uid, { losses: 1 }); }
       }
+      if (counted) for (const k of fair.keys) statPairs.set(k, (statPairs.get(k) || []).filter(t => fair.now - t < PAIR_MS).concat(fair.now));
       try { room.elo = rateMatch(room, winner, leaver, list); } catch (e) { console.error('[rockleague] rating error', e && e.stack || e); room.elo = { rated: false, why: 'error' }; }
     }
-    const res = { t: 'end', winner, score: room.score.slice(), forfeit: leaver ? leaver.name : null, mvp, elo: room.elo || { rated: false },
+    const res = { t: 'end', winner, score: room.score.slice(), forfeit: leaver ? leaver.name : null, mvp, elo: room.elo || { rated: false }, nostats: room.noStats || {},
       stats: list.map(p => ({ id: p.cid, name: p.name, team: p.team, ...(room.st[p.cid] || {}) })) };
     room.ev.push({ t: 'end' });
     broadcast(room, res);
@@ -321,6 +350,10 @@ module.exports = function createRockLeague(ctx) {
       if (p.q.length) { const e = p.q.shift(); p.ack = e.s; p.last = e.inp; p.starve = 0; inp = e.inp; }
       else { p.starve++; inp = p.starve > STARVE_IDLE ? P.IDLE : p.last; }
       inputs[p.cid] = inp;
+      if (room.phase === 'play' && room.act) {                    // how much of the match each player actually played
+        const a = room.act[p.cid] || (room.act[p.cid] = { play: 0, on: 0 }); a.play++;
+        if (inp.thr || inp.steer || inp.jump || inp.boost || inp.pitch || inp.yaw || inp.roll || inp.slide) a.on++;
+      }
     }
     const frozen = room.phase === 'count' || room.phase === 'ready' || (room.size === 2 && room.phase === 'wait'), noBall = room.phase === 'goal' || room.phase === 'over';
     const ballBefore = { p: w.ball.p.slice(), v: w.ball.v.slice(), w: w.ball.w.slice() };
@@ -633,7 +666,7 @@ module.exports = function createRockLeague(ctx) {
     const p = { ws, dev: ctx.alts ? ctx.alts.devOf(req) : '', cid: 'c' + (nextId++), uid: '', name: '', authed: false, room: null, team: -1, car: { body: 'breaker', accent: ACCENTS[0] },
       q: [], lastSeq: -1, ack: -1, last: P.IDLE, starve: 0, msgs: 0, msgWindow: Date.now() };
     players.add(p);
-    const helloTimer = setTimeout(() => { if (!p.authed) try { ws.close(); } catch (_) {} }, 15000);
+    const helloTimer = setTimeout(() => { if (!p.authed) try { ws.terminate(); } catch (_) {} }, 10000);
     ws.on('pong', () => { ws._rlMissed = false; });
     ws.on('message', safe(raw => onMessage(p, raw), 'message'));
     ws.on('close', safe(() => {

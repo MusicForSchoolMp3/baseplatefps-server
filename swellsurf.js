@@ -289,7 +289,7 @@ module.exports = function createSurf(ctx) {
   wss.on('connection', (ws, req) => {
     const p = { ws, dev: ctx.alts ? ctx.alts.devOf(req) : '', cid: 's' + (nextId++), uid: '', name: '', authed: false, room: null, solo: null, st: null, look: cleanLook(null), msgs: 0, msgWindow: Date.now() };
     players.add(p);
-    const helloTimer = setTimeout(() => { if (!p.authed) try { ws.close(); } catch (_) {} }, 15000);
+    const helloTimer = setTimeout(() => { if (!p.authed) try { ws.terminate(); } catch (_) {} }, 10000);
     ws.on('pong', () => { ws._surfMissed = false; });
     ws.on('message', safe(raw => onMessage(p, raw), 'message'));
     ws.on('close', safe(() => { clearTimeout(helloTimer); players.delete(p); leaveRoom(p); if (byUid.get(p.uid) === p) byUid.delete(p.uid); }, 'close'));

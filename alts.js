@@ -137,5 +137,12 @@ module.exports = function createAlts({ getDb, admin, modRec, secret, EMAIL_DOMAI
   // when an account is looked at in the panel but hasn't connected since the server started (flags from earlier)
   function warm(uid) { const db = getDb(); if (db && uid && !loadedUid.has(uid)) loadUid(db, uid).then(async () => { for (const d of uidDevs.get(uid) || []) for (const u of (devAcc.get(d) || new Map()).keys()) await banInfo(u); }).catch(() => {}); }
 
-  return { tag, headers, devOf, seen, noteBan, noteUnban, bannedAltsOf, warm, _readCookie: readCookie };
+  // have these two accounts ever been on the same browser? (used so nobody can farm stats or rank with their own alt)
+  function shareDevice(a, b) {
+    if (!a || !b || a === b) return a === b && !!a;
+    const da = uidDevs.get(a), db = uidDevs.get(b); if (!da || !db) return false;
+    for (const d of da) if (db.has(d)) return true;
+    return false;
+  }
+  return { tag, headers, devOf, seen, noteBan, noteUnban, bannedAltsOf, warm, shareDevice, _readCookie: readCookie };
 };

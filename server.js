@@ -63,6 +63,13 @@ try {
 const memStats = new Map();   // uid -> stats, used when there's no database (and as a cache)
 const blankStats = () => Object.fromEntries(COS.STATS.map(k => [k, 0]));
 
+// sign-in checks: a real sign-in is checked once and remembered until it expires (reconnects cost nothing), junk is turned
+// away before any work is done, and the checks themselves are rate limited so a flood of fake logins can't use up the CPU
+const GUARD = require('./guard.js')();
+const JWT_RE = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/;
+const tokOk = new Map(), tokBad = new Map();
+const tokKey = t => require('crypto').createHash('sha256').update(t).digest('base64');
+setInterval(() => { const now = Date.now(); for (const [k, v] of tokOk) if (v.until < now) tokOk.delete(k); for (const [k, v] of tokBad) if (v < now) tokBad.delete(k); }, 60000).unref();
 async function verifyToken(token) {
   if (DEV_TOKENS && typeof token === 'string' && token.startsWith('dev:')) {
     const [, uid, name, kills] = token.split(':');
@@ -70,8 +77,16 @@ async function verifyToken(token) {
     if (kills && !memStats.has(uid)) memStats.set(uid, Object.assign(blankStats(), { kills: Number(kills) || 0 }));
     return { uid, email: name.toLowerCase() + '@' + EMAIL_DOMAIN, devName: name };
   }
-  if (!admin || typeof token !== 'string' || token.length > 4096) throw new Error('no auth');
-  const d = await admin.auth().verifyIdToken(token);
+  if (!admin || typeof token !== 'string' || token.length > 4096 || !JWT_RE.test(token)) throw new Error('no auth');
+  const k = tokKey(token), now = Date.now();
+  const hit = tokOk.get(k); if (hit && hit.until > now) return { uid: hit.uid, email: hit.email };
+  if (tokBad.has(k)) throw new Error('no auth');
+  if (!(await GUARD.auth())) throw new Error('busy');
+  let d;
+  try { d = await admin.auth().verifyIdToken(token); }
+  catch (e) { if (/argument-error|invalid-id-token|id-token-expired|id-token-revoked/.test(String(e && e.code)) && tokBad.size < 50000) tokBad.set(k, now + 10 * 60000); throw e; }
+  if (tokOk.size >= 50000) tokOk.clear();
+  tokOk.set(k, { uid: d.uid, email: d.email || '', until: Math.min((Number(d.exp) || 0) * 1000, now + 60 * 60000) });
   return { uid: d.uid, email: d.email || '' };
 }
 
@@ -859,13 +874,16 @@ const surfCall = (fn, dflt) => { try { return SURF ? fn(SURF) : dflt; } catch (e
 const ocbCall = (fn, dflt) => { try { return OCB ? fn(OCB) : dflt; } catch (e) { console.error('[othercolourbike]', e && e.message); return dflt; } };
 const rlCall = (fn, dflt) => { try { return RL ? fn(RL) : dflt; } catch (e) { console.error('[rockleague]', e && e.message); return dflt; } };
 
-const server = http.createServer((req, res) => {
+let statusCache = '', statusAt = 0;
+const server = http.createServer(GUARD.serverOptions, (req, res) => {
   if (req.url === '/health') { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); return; }
+  if (!GUARD.http(req, res)) return;                              // too many requests from one address (or everyone): 429
   if (req.url === '/status') {                                   // the arcade page shows how many are playing
+    if (Date.now() - statusAt < 1000) { res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*', 'cache-control': 'no-store' }); res.end(statusCache); return; }
     let n = 0; for (const r of rooms.values()) n += r.players.size;
     const pub = rooms.get('PUBLIC');
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*', 'cache-control': 'no-store' });
-    res.end(JSON.stringify({ players: n, public: { players: pub.players.size, mode: pub.mode, map: pub.map, phase: pub.phase }, rockleague: rlCall(r => r.status(), null), othercolourbike: ocbCall(r => r.status(), null), swellsurf: surfCall(r => r.status(), null), highwaybike: hbCall(r => r.status(), null) }));
+    statusAt = Date.now(); res.end(statusCache = JSON.stringify({ players: n, public: { players: pub.players.size, mode: pub.mode, map: pub.map, phase: pub.phase }, rockleague: rlCall(r => r.status(), null), othercolourbike: ocbCall(r => r.status(), null), swellsurf: surfCall(r => r.status(), null), highwaybike: hbCall(r => r.status(), null) }));
     return;
   }
   if (req.url.startsWith('/fps/')) {
@@ -899,6 +917,7 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 });
 server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => {});
+  if (!GUARD.upgrade(req, socket)) return;                          // too many connections from one address, or too fast: refused
   ALTS.tag(req);                                                    // the browser's device ID (read or handed out) for whichever game this is
   const path = String(req.url || '/').split('?')[0];
   if (path === '/notify') { NOTIFY.handleUpgrade(req, socket, head); return; }                     // owner messages / jumpscares (every page)
@@ -918,7 +937,7 @@ wss.on('connection', (ws, req) => {
     ammo: { rifle: 30, pistol: 12, sniper: 1 }, reloadUntil: 0, reloadStart: 0, reloadWeapon: '', skins: '||',
     hist: [], shotCredit: SHOT_BURST, creditAt: 0,
     lastPosAt: 0, lastFixAt: 0, msgs: 0, msgWindow: Date.now() };
-  const helloTimer = setTimeout(() => { if (!p.authed) ws.close(); }, 15000);
+  const helloTimer = setTimeout(() => { if (!p.authed) ws.terminate(); }, 10000);
   ws.on('pong', () => { ws._bpMissed = false; });
   ws.on('message', raw => {
     const now = Date.now();
@@ -949,4 +968,5 @@ setInterval(() => {
   }
 }, 20000);
 
+GUARD.harden(server);                                               // slow-drip connections time out
 server.listen(PORT, () => console.log(`Baseplate FPS server listening on port ${PORT}${DEV_TOKENS ? ' (DEV TOKENS ON)' : ''}`));

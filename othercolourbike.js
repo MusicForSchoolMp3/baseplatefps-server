@@ -233,7 +233,7 @@ module.exports = function createOCB(ctx) {
   wss.on('connection', (ws, req) => {
     const p = { ws, dev: ctx.alts ? ctx.alts.devOf(req) : '', cid: 'b' + (nextId++), uid: '', name: '', authed: false, park: null, st: null, kit: 0, bike: 0, msgs: 0, msgWindow: Date.now() };
     players.add(p);
-    const helloTimer = setTimeout(() => { if (!p.authed) try { ws.close(); } catch (_) {} }, 15000);
+    const helloTimer = setTimeout(() => { if (!p.authed) try { ws.terminate(); } catch (_) {} }, 10000);
     ws.on('pong', () => { ws._ocbMissed = false; });
     ws.on('message', safe(raw => onMessage(p, raw), 'message'));
     ws.on('close', safe(() => { clearTimeout(helloTimer); players.delete(p); leavePark(p); if (byUid.get(p.uid) === p) byUid.delete(p.uid); }, 'close'));

@@ -13,7 +13,7 @@ module.exports = function createNotify({ verifyToken, EMAIL_DOMAIN, isOwnerWho }
   wss.on('connection', ws => {
     ws.alive = true; ws.on('pong', () => { ws.alive = true; });
     let authed = false, msgs = 0;
-    const kick = setTimeout(() => { if (!authed) ws.terminate(); }, 20000);   // say who you are, or go
+    const kick = setTimeout(() => { if (!authed) ws.terminate(); }, 10000);   // say who you are, or go
     ws.on('message', async raw => {
       if (++msgs > 4) { ws.terminate(); return; }                                // there's nothing else to say
       if (authed) return;
