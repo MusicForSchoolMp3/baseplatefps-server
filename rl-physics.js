@@ -79,7 +79,7 @@
   /* ---------- world state ---------- */
   function newCar(id, team) {
     return { id, team, p: [0, CAR.ride, 0], q: [0, 0, 0, 1], v: [0, 0, 0], w: [0, 0, 0], boost: 33.3,
-      jumped: 0, jumpT: 0, holdT: 0, dj: 0, dodgeT: -1, dax: [0, 0, 0], airT: 0, lock: 0, prevJump: 0, demoT: 0, ground: 0, bodyT: 0, nrm: [0, 1, 0], pw: 0, fz: 0 };
+      jumped: 0, jumpT: 0, holdT: 0, dj: 0, dodgeT: -1, dax: [0, 0, 0], airT: 0, lock: 0, prevJump: 0, demoT: 0, ground: 0, bodyT: 0, nrm: [0, 1, 0], pw: 0, fz: 0, am: 0 };
   }
   function newWorld() {
     return { tick: 0, ball: { p: [0, BALL.r, 0], v: [0, 0, 0], w: [0, 0, 0] }, cars: [], pads: PADS.map(() => 0) };
@@ -97,13 +97,13 @@
       const [sx, sz] = KICKOFFS[spot];
       const x = c.team === 0 ? sx : -sx, z = c.team === 0 ? sz : -sz;
       const yaw = Math.atan2(-x, -z);             // face the ball
-      Object.assign(c, newCar(c.id, c.team), { p: [x, CAR.ride, z], q: qFromYaw(yaw), boost: 33.3, pw: c.pw || 0, fz: c.fz || 0 });
+      Object.assign(c, newCar(c.id, c.team), { p: [x, CAR.ride, z], q: qFromYaw(yaw), boost: 33.3, pw: c.pw || 0, fz: c.fz || 0, am: c.am || 0 });
     }
     world.pads = PADS.map(() => 0);
   }
   function respawn(c, tick) {
     const s = c.team === 0 ? -1 : 1, side = (tick | 0) % 2 ? -1 : 1;
-    Object.assign(c, newCar(c.id, c.team), { p: [side * 24, CAR.ride, s * 46], q: qFromYaw(s < 0 ? 0 : Math.PI), boost: 33.3, pw: c.pw || 0, fz: c.fz || 0 });
+    Object.assign(c, newCar(c.id, c.team), { p: [side * 24, CAR.ride, s * 46], q: qFromYaw(s < 0 ? 0 : Math.PI), boost: 33.3, pw: c.pw || 0, fz: c.fz || 0, am: c.am || 0 });
   }
 
   /* ---------- one car for one step ---------- */
@@ -279,10 +279,46 @@
     b.w = mul(b.w, 1 - 0.04 * dt);                              // a little air drag on the spin too
     const ws = len(b.w); if (ws > BALL.maxW) b.w = mul(b.w, BALL.maxW / ws);
   }
+  /* a guided ball: after a car with c.am set (only the server sets it) touches the ball, the ball keeps the speed of the hit
+     but leaves on a shot arc into the other goal, then bends gently towards it until another car touches it. It lives in
+     the physics so every screen predicts exactly what the server does (no jump after the touch). b.g holds its state. */
+  const GUIDE_TURN = 0.75 * DT;
+  function hash01(n) { n = (n ^ 61) ^ (n >>> 16); n = Math.imul(n, 9); n ^= n >>> 4; n = Math.imul(n, 0x27d4eb2d); n ^= n >>> 15; return (n >>> 0) / 4294967296; }
+  function guideTarget(team, tick) { const k = Math.floor(tick / 240) * 2 + (team === 1 ? 1 : 0); return [(hash01(k * 3 + 1) * 2 - 1) * (GOAL.hx - 2.3), 1.1 + hash01(k * 3 + 2) * (GOAL.h - 3.0), (team === 1 ? -1 : 1) * (F.hz + 2)]; }
+  function guideVel(b, t, speed) {                   // a shot from where the ball is, at this speed, that arrives at t
+    const dx = t[0] - b.p[0], dz = t[2] - b.p[2], D = Math.hypot(dx, dz) || 1e-6, dy = t[1] - b.p[1], s2 = speed * speed;
+    const disc = s2 * s2 - G * (G * D * D + 2 * dy * s2);
+    let vy;
+    if (disc >= 0) vy = speed * Math.sin(Math.atan((s2 - Math.sqrt(disc)) / (G * D)));   // the low, natural arc
+    else vy = Math.max(-speed * 0.2, Math.min(b.v[1], speed * 0.25));                   // too soft to fly in: it rolls there
+    const h = Math.sqrt(Math.max(0, s2 - vy * vy));
+    return [dx / D * h, vy, dz / D * h];
+  }
+  function guideHit(c, b, tick) {
+    const speed = len(b.v), t = guideTarget(c.team, tick);
+    b.g = [t[0], t[1], t[2], tick + 40 * 120, Math.min(speed, 10) * 0.75, 0];
+    if (speed <= 0.5) return;
+    const v = guideVel(b, t, speed);
+    // hit from the wrong side (your own car between the ball and the goal): it pops up over the car instead
+    const cx = c.p[0] - b.p[0], cz = c.p[2] - b.p[2], cd = Math.hypot(cx, cz), hd = Math.hypot(v[0], v[2]);
+    if (cd < 3 && hd > 0.01 && (cx * v[0] + cz * v[2]) / (cd * hd) > 0.35 && v[1] < speed * 0.55) { const vy = speed * 0.55, h = Math.sqrt(speed * speed - vy * vy) / hd; v[0] *= h; v[2] *= h; v[1] = vy; }
+    b.v = v;
+  }
+  function guideStep(b, tick) {
+    const g = b.g; if (!g) return;
+    if (tick > g[3]) { b.g = null; return; }
+    let speed = len(b.v); if (speed < 0.3) return;
+    if (speed < g[4] && b.p[1] < BALL.r + 0.3) { const k = g[4] / speed; b.v[0] *= k; b.v[2] *= k; speed = len(b.v); }   // a soft touch keeps rolling
+    const want = guideVel(b, g, speed), ang = Math.acos(clamp(dot(b.v, want) / (speed * speed), -1, 1));
+    if (ang < 1e-4) return;
+    g[5] += Math.min(ang, GUIDE_TURN); if (g[5] > 2.6) { b.g = null; return; }   // never loops round: past ~150 degrees it gives up
+    const k = Math.min(1, GUIDE_TURN / ang), nv = [b.v[0] + (want[0] - b.v[0]) * k, b.v[1] + (want[1] - b.v[1]) * k, b.v[2] + (want[2] - b.v[2]) * k];
+    b.v = mul(nv, speed / (len(nv) || 1));
+  }
   // a car hitting the ball: a solid bounce plus the extra push that makes shots fly
   const HIT = [[0, 0.65], [5, 0.65], [23, 0.55], [46, 0.3]];
   function hitScale(s) { for (let i = 1; i < HIT.length; i++) if (s <= HIT[i][0]) { const [s0, k0] = HIT[i - 1], [s1, k1] = HIT[i]; return k0 + (k1 - k0) * (s - s0) / (s1 - s0); } return 0.3; }
-  function carBall(c, b, events) {
+  function carBall(c, b, events, tick) {
     if (c.demoT > 0) return;
     const l = rot(inv(c.q), sub(b.p, c.p));
     const cl = [clamp(l[0], -CAR.hx, CAR.hx), clamp(l[1], -CAR.hy, CAR.hy), clamp(l[2], -CAR.hz, CAR.hz)];
@@ -292,7 +328,7 @@
     if (dist > 1e-6) nl = mul(dl, 1 / dist);
     else { const ex = [CAR.hx - Math.abs(l[0]), CAR.hy - Math.abs(l[1]), CAR.hz - Math.abs(l[2])], i = ex.indexOf(Math.min(...ex)); nl = [0, 0, 0]; nl[i] = Math.sign(l[i]) || 1; }
     const n = rot(c.q, nl), pen = BALL.r - dist;
-    if (c.fz) { addTo(b.p, n, pen); const vn0 = dot(b.v, n); if (vn0 < 0) { addTo(b.v, n, -vn0 * 1.6); events.push({ t: 'touch', id: c.id, s: -vn0, p: b.p.slice() }); } return; }   // a frozen car is a block of ice
+    if (c.fz) { addTo(b.p, n, pen); const vn0 = dot(b.v, n); if (vn0 < 0) { addTo(b.v, n, -vn0 * 1.6); events.push({ t: 'touch', id: c.id, s: -vn0, p: b.p.slice() }); b.g = null; } return; }   // a frozen car is a block of ice
     const m = CAR.massRatio;
     addTo(b.p, n, pen * m / (m + 1)); addTo(c.p, n, -pen / (m + 1));
     const rc = rot(c.q, cl), vcp = add(c.v, cross(c.w, rc));
@@ -304,6 +340,7 @@
     const s = Math.min(len(vrel), 46);
     const flat = sub(b.p, c.p); flat[1] *= 0.35;
     addTo(b.v, norm(flat), s * hitScale(s));
+    if (c.am) guideHit(c, b, tick | 0); else b.g = null;
     events.push({ t: 'touch', id: c.id, s, p: b.p.slice() });
   }
   function carCar(a, b, events) {
@@ -352,9 +389,9 @@
     return -1;
   }
   // where the ball will go with nobody touching it: returns the team that would score within secs, or -1
-  function ballFuture(b, secs) {
-    const c = { p: b.p.slice(), v: b.v.slice(), w: b.w.slice() }, ev = [];
-    for (let i = 0, n = Math.round(secs / DT); i < n; i++) { stepBall(c, DT, ev); const g = goalCheck(c); if (g >= 0) return g; }
+  function ballFuture(b, secs, tick) {
+    const c = { p: b.p.slice(), v: b.v.slice(), w: b.w.slice(), g: b.g && tick != null ? b.g.slice() : null }, ev = [];
+    for (let i = 0, n = Math.round(secs / DT); i < n; i++) { stepBall(c, DT, ev); if (c.g) guideStep(c, tick + i); const g = goalCheck(c); if (g >= 0) return g; }
     return -1;
   }
   const IDLE = { thr: 0, steer: 0, pitch: 0, yaw: 0, roll: 0, jump: false, boost: false, slide: false };
@@ -370,7 +407,8 @@
     if (!frozen) {
       if (!noBall) {
         stepBall(world.ball, DT, events);
-        for (const c of world.cars) carBall(c, world.ball, events);
+        if (world.ball.g) guideStep(world.ball, world.tick);
+        for (const c of world.cars) carBall(c, world.ball, events, world.tick);
       }
       for (let i = 0; i < world.cars.length; i++) for (let j = i + 1; j < world.cars.length; j++) carCar(world.cars[i], world.cars[j], events);
       stepPads(world, DT, events);
@@ -391,21 +429,21 @@
   const R4 = v => Math.round(v * 10000) / 10000;
   function packCar(c) {
     return [c.id, c.team, ...c.p.map(R4), ...c.q.map(R4), ...c.v.map(R4), ...c.w.map(R4), R4(c.boost), c.jumped, R4(c.jumpT), R4(c.holdT), c.dj,
-      R4(c.dodgeT), ...c.dax.map(R4), R4(c.airT), c.lock, c.prevJump, R4(c.demoT), c.ground, R4(c.bodyT), ...c.nrm.map(R4), c.pw ? 1 : 0, c.fz ? 1 : 0];
+      R4(c.dodgeT), ...c.dax.map(R4), R4(c.airT), c.lock, c.prevJump, R4(c.demoT), c.ground, R4(c.bodyT), ...c.nrm.map(R4), c.pw ? 1 : 0, c.fz ? 1 : 0, c.am ? 1 : 0];
   }
   function unpackCar(a) {
     let i = 0; const g = () => a[i++];
     const c = newCar(g(), g());
     c.p = [g(), g(), g()]; c.q = [g(), g(), g(), g()]; c.v = [g(), g(), g()]; c.w = [g(), g(), g()]; c.boost = g();
     c.jumped = g(); c.jumpT = g(); c.holdT = g(); c.dj = g(); c.dodgeT = g(); c.dax = [g(), g(), g()]; c.airT = g(); c.lock = g(); c.prevJump = g(); c.demoT = g();
-    c.ground = g(); c.bodyT = g(); c.nrm = [g(), g(), g()]; c.pw = g() === 1 ? 1 : 0; c.fz = g() === 1 ? 1 : 0;
+    c.ground = g(); c.bodyT = g(); c.nrm = [g(), g(), g()]; c.pw = g() === 1 ? 1 : 0; c.fz = g() === 1 ? 1 : 0; c.am = g() === 1 ? 1 : 0;
     qNorm(c.q);
     return c;
   }
-  const packBall = b => [...b.p.map(R4), ...b.v.map(R4), ...b.w.map(R4)];
-  const unpackBall = a => ({ p: a.slice(0, 3), v: a.slice(3, 6), w: a.slice(6, 9) });
+  const packBall = b => b.g ? [...b.p.map(R4), ...b.v.map(R4), ...b.w.map(R4), ...b.g.map(R4)] : [...b.p.map(R4), ...b.v.map(R4), ...b.w.map(R4)];
+  const unpackBall = a => ({ p: a.slice(0, 3), v: a.slice(3, 6), w: a.slice(6, 9), g: a.length >= 15 ? a.slice(9, 15) : null });
   function cloneWorld(w) {
-    return { tick: w.tick, ball: { p: w.ball.p.slice(), v: w.ball.v.slice(), w: w.ball.w.slice() }, cars: w.cars.map(c => Object.assign({}, c, { p: c.p.slice(), q: c.q.slice(), v: c.v.slice(), w: c.w.slice(), dax: c.dax.slice(), nrm: c.nrm.slice() })), pads: w.pads.slice() };
+    return { tick: w.tick, ball: { p: w.ball.p.slice(), v: w.ball.v.slice(), w: w.ball.w.slice(), g: w.ball.g ? w.ball.g.slice() : null }, cars: w.cars.map(c => Object.assign({}, c, { p: c.p.slice(), q: c.q.slice(), v: c.v.slice(), w: c.w.slice(), dax: c.dax.slice(), nrm: c.nrm.slice() })), pads: w.pads.slice() };
   }
 
   const api = { DT, G, F, GOAL, BALL, CAR, PADS, KICKOFFS, inside, normalAt, newWorld, newCar, kickoffPlace, respawn, step, goalCheck, ballFuture,
